@@ -1,7 +1,7 @@
 "use client";
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { CheckCircle2, ImageOff, Link2, PenLine, ShieldCheck } from "lucide-react";
+import { CheckCircle2, ImageOff, Link2, PenLine, Printer, ShieldCheck } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 
@@ -15,11 +15,13 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { useFoto } from "@/hooks/use-foto";
 import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
+import { useBrand } from "@/lib/brand";
 import { dataHora } from "@/lib/format";
 import type { TermoEstado } from "@/lib/tipos-alunos";
 
 import { AssinaturaPad } from "./assinatura-pad";
 import { useAluno } from "./aba-dados";
+import { imprimirTermo } from "./imprimir-termo";
 import { mascaraCpf } from "./mascaras";
 
 function Assinatura({ url }: { url: string }) {
@@ -32,6 +34,7 @@ function Assinatura({ url }: { url: string }) {
 /** Aba "Uso da imagem": estado do termo, aceite registrado e assinatura feita na tela do estúdio. */
 export function AbaImagem({ alunoId }: { alunoId: number }) {
   const { pode } = useAuth();
+  const marca = useBrand();
   const qc = useQueryClient();
   const podeEditar = pode("alunos.editar");
   const aluno = useAluno(alunoId);
@@ -41,6 +44,8 @@ export function AbaImagem({ alunoId }: { alunoId: number }) {
   const [nome, setNome] = useState("");
   const [documento, setDocumento] = useState("");
   const [png, setPng] = useState<string | null>(null);
+  // imagem da assinatura (rota protegida) para sair no termo impresso
+  const assinaturaSrc = useFoto(termo.data?.assinado ? termo.data.assinatura_url : null);
 
   const atualizar = (t: TermoEstado) => {
     qc.setQueryData(["aluno", alunoId, "termo"], t);
@@ -110,8 +115,19 @@ export function AbaImagem({ alunoId }: { alunoId: number }) {
               </div>
             </div>
           </div>
-          {podeEditar && (
-            <div className="flex flex-wrap gap-2">
+          <div className="flex flex-wrap gap-2">
+            <Button variant="outline" disabled={!t.texto_html} onClick={() =>
+                imprimirTermo({
+                  termo: t,
+                  aluno: { nome: aluno.data?.nome ?? "", cpf: aluno.data?.cpf ? mascaraCpf(aluno.data.cpf) : null },
+                  estudio: { nome: marca.nome_exibicao, logoSrc: marca.logoSrc, cor: marca.cor_destaque },
+                  assinaturaSrc,
+                })
+              }>
+              <Printer /> Imprimir Uso da Imagem
+            </Button>
+            {podeEditar && (
+              <>
               <Button onClick={abrirAssinatura} disabled={!t.termo}>
                 <PenLine /> {t.assinado ? "Assinar novamente" : "Assinar agora"}
               </Button>
@@ -127,8 +143,9 @@ export function AbaImagem({ alunoId }: { alunoId: number }) {
                 </TooltipTrigger>
                 <TooltipContent>Disponível quando o módulo de comunicação (WhatsApp) for ligado.</TooltipContent>
               </Tooltip>
-            </div>
-          )}
+              </>
+            )}
+          </div>
         </div>
         {!t.termo && (
           <p className="mt-4 rounded-lg border border-warning/30 bg-warning/10 p-3 text-sm text-warning-ink">
