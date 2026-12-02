@@ -1,8 +1,9 @@
-"""A migração inicial provisória reproduz o esquema dos modelos (SQLite) e renderiza para PostgreSQL."""
+"""As migrações (0001 + as seguintes, em ordem) reproduzem o esquema dos modelos (SQLite) e renderizam para PostgreSQL."""
 
 import importlib.util
 import io
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from alembic.operations import Operations
@@ -12,16 +13,41 @@ from sqlalchemy import create_engine, inspect
 from app.core.db import Base
 from app.modules import registrar_modelos
 
-ARQUIVO = Path(__file__).resolve().parents[2] / "alembic" / "versions" / "0001_esquema_inicial.py"
+VERSOES = Path(__file__).resolve().parents[2] / "alembic" / "versions"
+ARQUIVO = VERSOES / "0001_esquema_inicial.py"
+
+
+def _carregar(arquivo: Path):
+    spec = importlib.util.spec_from_file_location(f"migracao_{arquivo.stem}", arquivo)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 @pytest.fixture(scope="module")
 def migracao():
+    """Todas as migrações encadeadas pelo `down_revision`, aplicadas como uma só (upgrade em ordem, downgrade ao contrário)."""
     registrar_modelos()
-    spec = importlib.util.spec_from_file_location("migracao_0001", ARQUIVO)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    mods = {m.revision: m for m in map(_carregar, sorted(VERSOES.glob("[0-9]*.py")))}
+    ordem, atual = [], None
+    while True:
+        prox = [m for m in mods.values() if m.down_revision == atual]
+        if not prox:
+            break
+        assert len(prox) == 1, "migrações com mais de uma cabeça"
+        ordem.append(prox[0])
+        atual = prox[0].revision
+    assert len(ordem) == len(mods), "migração fora da cadeia"
+
+    def upgrade():
+        for m in ordem:
+            m.upgrade()
+
+    def downgrade():
+        for m in reversed(ordem):
+            m.downgrade()
+
+    return SimpleNamespace(upgrade=upgrade, downgrade=downgrade)
 
 
 def _esquema(eng):
@@ -86,6 +112,6 @@ def test_migracao_nao_usa_default_numerico_em_booleano():
     """PostgreSQL recusa `BOOLEAN DEFAULT 1` (só o SQLite aceita): o primeiro deploy real quebrou por isso."""
     import re
 
-    texto = ARQUIVO.read_text(encoding="utf-8")
+    texto = " ".join(a.read_text(encoding="utf-8") for a in VERSOES.glob("[0-9]*.py"))
     assert not re.search(r"sa\.Boolean\(\), server_default=sa\.text\('[01]'\)", texto)
 
