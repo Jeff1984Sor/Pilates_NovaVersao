@@ -57,6 +57,8 @@ export interface AlunoOut {
   atualizado_em: string;
   aulas_reservadas: number;
   vinculos: Vinculos;
+  /** criado automaticamente (check-in do TotalPass): falta a equipe completar a ficha */
+  pre_cadastro: boolean;
 }
 
 /** Cabeçalho mínimo (perfil Professor): sem CPF nem telefone. */

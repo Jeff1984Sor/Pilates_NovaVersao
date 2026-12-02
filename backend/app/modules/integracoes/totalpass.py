@@ -14,6 +14,7 @@ Chaves e token do webhook ficam cifrados no banco e NUNCA aparecem em log, respo
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import re
@@ -36,12 +37,19 @@ from app.modules.agenda import servico as agenda
 from app.modules.agenda.models import AulaSessao, Reserva, StatusReserva
 from app.modules.alunos.models import Aluno, AlunoTelefone, StatusAluno
 from app.modules.cadastros.models import TipoServico, proximo_codigo
-from app.modules.integracoes.models import TotalpassConfig, TotalpassEvento
+from app.modules.integracoes.models import TotalpassCheckin, TotalpassConfig, TotalpassEvento
 
 log = logging.getLogger(__name__)
 
 FUSO = ZoneInfo("America/Sao_Paulo")
 URL_BASE_PADRAO = "https://booking-api.totalpass.com"
+# (reservas, check-in) por ambiente. "homologacao" = staging do TotalPass (unidade de teste deles).
+URLS = {
+    "producao": ("https://booking-api.totalpass.com", "https://gym-service-api.totalpass.com"),
+    "homologacao": ("https://booking-api.staging.totalpass.com", "https://gym-service-api.staging.totalpass.com"),
+}
+AMBIENTES = tuple(URLS)
+TIPO_CHECKIN = "CHECK_IN_CREATED"
 STATUS_CANCELAMENTO = {"canceled", "cancelled", "inactive"}
 RESULTADOS_FINAIS = ("processado", "cancelado")  # não reprocessar
 
@@ -75,15 +83,24 @@ def final_do_segredo(valor_cifrado: str | None) -> str | None:
 
 # ------------------------------------------------------------------------------------------------ cliente HTTP
 class ClienteTotalpass:
-    def __init__(self, base_url: str | None = None, *, transport: httpx.BaseTransport | None = None, timeout: float = 20):
-        self.base_url = (base_url or os.environ.get("TOTALPASS_BOOKING_BASE_URL") or URL_BASE_PADRAO).rstrip("/")
-        self._http = httpx.Client(transport=transport, timeout=timeout)
+    def __init__(self, base_url: str | None = None, *, transport: httpx.BaseTransport | None = None, timeout: float = 20,
+                 ambiente: str = "producao", gym_url: str | None = None):
+        reservas, checkin = URLS.get(ambiente, URLS["producao"])
+        if ambiente == "producao":
+            reservas = os.environ.get("TOTALPASS_BOOKING_BASE_URL") or reservas
+            checkin = os.environ.get("TOTALPASS_GYM_BASE_URL") or checkin
+        self.base_url = (base_url or reservas).rstrip("/")
+        # um `base_url` explícito (testes) vale para as duas APIs, salvo `gym_url`
+        self.gym_url = (gym_url or base_url or checkin).rstrip("/")
+        self._http = httpx.Client(transport=transport, timeout=timeout, follow_redirects=False)
 
     def fechar(self) -> None:
         self._http.close()
 
-    def autenticar(self, partner_api_key: str, place_api_key: str) -> str:
-        resp = self._http.post(f"{self.base_url}/partner/auth",
+    def autenticar(self, partner_api_key: str, place_api_key: str, *, api: str = "reservas") -> str:
+        """Token JWT (vale 24 h). `api`: "reservas" (booking-api) ou "checkin" (gym-service-api)."""
+        base = self.gym_url if api == "checkin" else self.base_url
+        resp = self._http.post(f"{base}/partner/auth",
                                json={"partner_api_key": partner_api_key, "place_api_key": place_api_key})
         resp.raise_for_status()
         dados = resp.json() if resp.content else {}
@@ -92,10 +109,8 @@ class ClienteTotalpass:
             raise ErroTotalpass("O TotalPass respondeu sem token de acesso.")
         return token
 
-    def listar_slots(self, token: str, de: str, ate: str, place_id: str = "") -> list[dict]:
+    def listar_slots(self, token: str, de: str, ate: str) -> list[dict]:
         params = {"slotDateFrom": de, "slotDateTo": ate}
-        if place_id:
-            params["placeId"] = place_id
         resp = self._http.get(f"{self.base_url}/partner/slot", params=params,
                               headers={"Authorization": f"Bearer {token}", "accept": "application/json"})
         resp.raise_for_status()
@@ -108,6 +123,45 @@ class ClienteTotalpass:
         return []
 
 
+    def _auth(self, token: str) -> dict:
+        return {"Authorization": f"Bearer {token}", "accept": "application/json"}
+
+    def registrar_webhook_checkin(self, token: str, url: str) -> str:
+        """Cadastra (ou troca) a URL que recebe os check-ins. Devolve "criado" ou "atualizado"."""
+        atual = self._http.get(f"{self.gym_url}/partner/webhook/get", headers=self._auth(token))
+        existe = False
+        if atual.status_code == 200 and atual.content:
+            dados = atual.json()
+            hooks = dados.get("webhooks") if isinstance(dados, dict) else None
+            existe = any(isinstance(h, dict) and h.get("webhook_type") == "CHECKIN" for h in (hooks or []))
+        corpo = {"webhook_url": url, "webhook_type": "CHECKIN"}
+        if existe:
+            self._http.put(f"{self.gym_url}/partner/webhook/update", json=corpo, headers=self._auth(token)).raise_for_status()
+            return "atualizado"
+        self._http.post(f"{self.gym_url}/partner/webhook/create", json=corpo, headers=self._auth(token)).raise_for_status()
+        return "criado"
+
+    def assinar_webhook_reservas(self, token: str, url: str) -> None:
+        self._http.post(f"{self.base_url}/partner/webhook/subscribe", json={"webhook_url": url},
+                        headers=self._auth(token)).raise_for_status()
+
+    def validar_checkin(self, endpoint: str) -> httpx.Response:
+        """POST na URL de confirmação recebida no check-in (só domínios do TotalPass: ver `endpoint_valido`)."""
+        if not endpoint_valido(endpoint):
+            raise ErroTotalpass("Endereço de validação do check-in inválido.")
+        return self._http.post(endpoint, headers={"accept": "application/json"})
+
+
+def endpoint_valido(url: str) -> bool:
+    """Só https em *.totalpass.com: o endereço vem no payload e não pode virar porta para outro servidor (SSRF)."""
+    try:
+        u = httpx.URL(url)
+    except Exception:  # noqa: BLE001
+        return False
+    host = (u.host or "").lower()
+    return u.scheme == "https" and (host == "totalpass.com" or host.endswith(".totalpass.com")) and u.port in (None, 443)
+
+
 _fabrica: Callable[[], ClienteTotalpass] = ClienteTotalpass
 
 
@@ -117,8 +171,8 @@ def definir_fabrica_cliente(fabrica: Callable[[], ClienteTotalpass] | None) -> N
     _fabrica = fabrica or ClienteTotalpass
 
 
-def novo_cliente() -> ClienteTotalpass:
-    return _fabrica()
+def novo_cliente(ambiente: str = "producao") -> ClienteTotalpass:
+    return ClienteTotalpass(ambiente=ambiente) if _fabrica is ClienteTotalpass else _fabrica()
 
 
 def _traduzir_http(exc: Exception) -> ErroTotalpass:
@@ -141,11 +195,12 @@ def _chaves(cfg: TotalpassConfig) -> tuple[str, str]:
 
 
 def testar_conexao(cfg: TotalpassConfig, cliente: ClienteTotalpass | None = None) -> None:
-    """Autentica no TotalPass com as chaves guardadas. Levanta `ErroTotalpass` (mensagem sem segredo)."""
+    """Autentica nas duas APIs do TotalPass (reservas e check-in). Levanta `ErroTotalpass` (mensagem sem segredo)."""
     pk, lk = _chaves(cfg)
-    c = cliente or novo_cliente()
+    c = cliente or novo_cliente(cfg.ambiente)
     try:
         c.autenticar(pk, lk)
+        c.autenticar(pk, lk, api="checkin")
     except Exception as exc:  # noqa: BLE001 - traduzido para mensagem segura
         raise _traduzir_http(exc) from None
     finally:
@@ -157,11 +212,17 @@ def montar_payload_do_slot(slot: dict) -> dict:
     """Port de `_build_totalpass_payload_from_slot`: aceita o slot do `/partner/slot` ou já no formato do webhook."""
     if not isinstance(slot, dict):
         return {}
-    if slot.get("event") or slot.get("user"):
-        payload = dict(slot)
-        payload["slot"] = slot.get("slot") or {}
-        return payload
     g = slot.get
+    if g("event") or g("user"):
+        payload = dict(slot)
+        interno = g("slot") if isinstance(g("slot"), dict) else {}
+        # formato real do GET /partner/slot: dados do slot no topo (`_id`, `status`, `slotDate`, `startTime`)
+        payload["slot"] = interno or {"id": g("_id") or g("id") or "", "status": g("status") or "",
+                                      "date": g("slotDate") or g("date") or "", "start_time": g("startTime") or g("start_time") or ""}
+        place = g("place")
+        if isinstance(place, dict) and not place.get("place") and place.get("id"):
+            payload["place"] = {**place, "place": place["id"]}
+        return payload
     return {
         "event": {"id": g("event_id") or g("eventId") or "", "title": g("event_title") or g("eventTitle") or g("title") or ""},
         "place": {"place": g("place_id") or g("placeId") or ""},
@@ -200,7 +261,9 @@ def _data_e_hora(payload: dict) -> tuple[date, time]:
     if not data_bruta:
         raise ErroTotalpass("Data não informada no payload.")
     try:
-        if "T" in data_bruta:
+        if "T" in data_bruta and hora_bruta:
+            base = datetime.strptime(data_bruta[:10], "%Y-%m-%d")  # o dia vale como veio; a hora é a do slot
+        elif "T" in data_bruta:
             base = datetime.fromisoformat(data_bruta.replace("Z", "+00:00"))
             if base.tzinfo is not None:
                 base = base.astimezone(FUSO).replace(tzinfo=None)
@@ -265,7 +328,7 @@ def _criar_aluno(db: Session, cfg: TotalpassConfig, user: dict, cpf: str) -> Alu
     aluno = Aluno(
         nome=_texto(user.get("name"), 150) or "Aluno TotalPass", cpf=cpf, sem_cpf=False,
         email=email if re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email) else None,
-        unidade_id=cfg.unidade_id, status=StatusAluno.ATIVO, codigo_legado=proximo_codigo(db, "aluno"),
+        unidade_id=cfg.unidade_id, status=StatusAluno.ATIVO, codigo_legado=proximo_codigo(db, "aluno"), pre_cadastro=True,
     )
     db.add(aluno)
     db.flush()
@@ -274,7 +337,7 @@ def _criar_aluno(db: Session, cfg: TotalpassConfig, user: dict, cpf: str) -> Alu
     if canonico:
         db.add(AlunoTelefone(aluno_id=aluno.id, ordem=1, numero=canonico, numero_original=bruto))
     audit.registrar(db, usuario=None, acao="totalpass.aluno_criar", entidade="aluno", entidade_id=aluno.id,
-                    descricao=f"Aluno {aluno.nome} criado automaticamente pelo TotalPass")
+                    descricao=f"Pré-cadastro do aluno {aluno.nome} criado pelo TotalPass")
     return aluno
 
 
@@ -380,10 +443,10 @@ def processar_payload(
 def sincronizar_dia(db: Session, cfg: TotalpassConfig, dia: date, cliente: ClienteTotalpass | None = None) -> dict:
     """Consulta `/partner/slot` do dia e processa cada slot como um evento. Devolve o resumo (contagens)."""
     pk, lk = _chaves(cfg)
-    c = cliente or novo_cliente()
+    c = cliente or novo_cliente(cfg.ambiente)
     try:
         token = c.autenticar(pk, lk)
-        slots = c.listar_slots(token, dia.isoformat(), dia.isoformat(), cfg.place_id or "")
+        slots = c.listar_slots(token, dia.isoformat(), dia.isoformat())
     except Exception as exc:  # noqa: BLE001
         raise _traduzir_http(exc) from None
     finally:
@@ -411,3 +474,129 @@ def registrar_sync(db: Session, cfg: TotalpassConfig, texto: str) -> None:
     cfg.sync_ultimo_em = agora_utc()
     cfg.sync_ultimo_resumo = texto[:300]
     db.commit()
+
+
+# ------------------------------------------------------------------------------------------------ check-in
+def _instante(v: Any) -> datetime | None:
+    texto = _texto(v, 40)
+    if not texto:
+        return None
+    try:
+        d = datetime.fromisoformat(texto.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return d if d.tzinfo else d.replace(tzinfo=FUSO)
+
+
+def chave_checkin(endpoint: str) -> str:
+    return hashlib.sha256(endpoint.encode()).hexdigest()
+
+
+def status_atual(c: TotalpassCheckin, agora: datetime | None = None) -> str:
+    """Pendente cujo prazo passou aparece como expirado (o TotalPass também recusa)."""
+    agora = agora or agora_utc()
+    if c.status == "pendente" and c.expira_em and c.expira_em <= agora:
+        return "expirado"
+    return c.status
+
+
+def processar_checkin(db: Session, cfg: TotalpassConfig, payload: dict) -> tuple[TotalpassCheckin, bool]:
+    """Grava o check-in (`CHECK_IN_CREATED`) para a recepção validar. Aluno novo vira PRÉ-CADASTRO.
+
+    Idempotente pela URL de validação (única por check-in). Devolve (check-in, novo?). Faz commit."""
+    endpoint = _texto(payload.get("endpoint"), 500)
+    if not endpoint_valido(endpoint):
+        raise ErroTotalpass("Check-in sem endereço de validação do TotalPass.")
+    chave = chave_checkin(endpoint)
+    existente = db.scalar(select(TotalpassCheckin).where(TotalpassCheckin.chave == chave))
+    if existente is not None:
+        return existente, False
+    user = payload.get("user") if isinstance(payload.get("user"), dict) else {}
+    info = payload.get("check_in") if isinstance(payload.get("check_in"), dict) else {}
+    tipo_doc = _texto(user.get("document_type"), 10).lower()
+    documento = so_digitos(user.get("document_number"))[:20]
+    cpf = documento if tipo_doc in ("", "cpf") else ""
+    agora = agora_utc()
+    c = TotalpassCheckin(
+        config_id=cfg.id, unidade_id=cfg.unidade_id, nome=_texto(user.get("name"), 150) or "Aluno TotalPass",
+        documento=documento or None, email=_texto(user.get("email"), 200) or None,
+        telefone=_texto(user.get("phone"), 30) or None, codigo_usuario=_texto(user.get("code"), 60) or None,
+        plano=_texto(info.get("plan_code"), 60) or None, iniciado_em=_instante(info.get("started_at")) or agora,
+        expira_em=_instante(info.get("expires_at")), endpoint_cifrado=cifrar(endpoint), chave=chave, status="pendente",
+        recebido_em=agora, aluno_novo=False, payload={**payload, "endpoint": "(cifrado)"},
+    )
+    try:
+        with agenda.savepoint(db):
+            aluno = _achar_aluno(db, cpf)
+            if aluno is None and cpf and validar_cpf(cpf):
+                aluno = _criar_aluno(db, cfg, user, cpf)
+                c.aluno_novo = True
+            c.aluno_id = aluno.id if aluno else None
+    except Exception:  # noqa: BLE001 - o check-in fica registrado mesmo se o pré-cadastro falhar
+        log.exception("Falha ao achar/criar o aluno do check-in do TotalPass")
+        c.aluno_id, c.aluno_novo = None, False
+    if c.aluno_id is None:
+        c.erro = "Aluno sem CPF válido: o pré-cadastro não foi criado."
+    db.add(c)
+    db.flush()
+    audit.registrar(db, usuario=None, acao="totalpass.checkin_receber", entidade="totalpass_checkin", entidade_id=c.id,
+                    descricao=f"Check-in TotalPass de {c.nome}" + (" (pré-cadastro criado)" if c.aluno_novo else ""))
+    db.commit()
+    return c, True
+
+
+_ERROS_VALIDACAO = {
+    "check_in_expired_alert": ("expirado", "Tempo do check-in expirou. O aluno precisa fazer um novo check-in no app."),
+    "check_in_not_available": ("erro", "O TotalPass informou que este check-in não está disponível."),
+}
+
+
+def validar_checkin(c: TotalpassCheckin, cfg: TotalpassConfig | None, cliente: ClienteTotalpass | None = None) -> None:
+    """Confirma o check-in no TotalPass e atualiza `status`/`erro` (sem commit). Levanta `ErroTotalpass` se recusado."""
+    endpoint = decifrar(c.endpoint_cifrado)
+    if not endpoint:
+        raise ErroTotalpass("Endereço de validação indisponível. Peça ao aluno um novo check-in.")
+    cli = cliente or novo_cliente(cfg.ambiente if cfg else "producao")
+    try:
+        resp = cli.validar_checkin(endpoint)
+    except ErroTotalpass:
+        raise
+    except httpx.HTTPError:
+        raise ErroTotalpass("Não foi possível falar com o TotalPass. Tente de novo.") from None
+    finally:
+        cli.fechar()
+    if resp.status_code in (200, 201, 204):
+        c.status, c.erro, c.validado_em = "validado", None, agora_utc()
+        return
+    status, mensagem = "erro", f"O TotalPass recusou a validação (erro {resp.status_code})."
+    if resp.status_code == 404:
+        mensagem = "O TotalPass não encontrou este check-in."
+    elif resp.status_code == 422:
+        try:
+            erros = resp.json().get("errors") or []
+            rotulo = str(((erros[0] or {}).get("source") or {}).get("label") or "")
+        except Exception:  # noqa: BLE001
+            rotulo = ""
+        status, mensagem = _ERROS_VALIDACAO.get(rotulo, ("erro", "O TotalPass não aceitou validar este check-in."))
+    c.status, c.erro = status, mensagem
+    raise ErroTotalpass(mensagem)
+
+
+def registrar_webhooks(cfg: TotalpassConfig, url: str, cliente: ClienteTotalpass | None = None) -> list[str]:
+    """Cadastra no TotalPass a URL do webhook (check-in e reservas). Devolve frases do que foi feito."""
+    pk, lk = _chaves(cfg)
+    c = cliente or novo_cliente(cfg.ambiente)
+    feito: list[str] = []
+    try:
+        token = c.autenticar(pk, lk, api="checkin")
+        feito.append(f"Check-in: webhook {c.registrar_webhook_checkin(token, url)}.")
+        try:
+            c.assinar_webhook_reservas(c.autenticar(pk, lk), url)
+            feito.append("Reservas: webhook assinado.")
+        except Exception as exc:  # noqa: BLE001 - reservas é opcional (a sincronização cobre)
+            feito.append(f"Reservas: não assinado ({_traduzir_http(exc)}).")
+    except Exception as exc:  # noqa: BLE001
+        raise _traduzir_http(exc) from None
+    finally:
+        c.fechar()
+    return feito

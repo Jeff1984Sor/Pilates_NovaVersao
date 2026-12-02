@@ -82,6 +82,8 @@ class TotalpassConfig(Base, Timestamped, CodigoLegado):
     sync_ativo: Mapped[bool] = mapped_column(Boolean, default=False)  # sincronização agendada (desligada por padrão)
     sync_ultimo_em: Mapped[datetime | None] = mapped_column(UtcDateTime())
     sync_ultimo_resumo: Mapped[str | None] = mapped_column(String(300))
+    # --- aditivo (0002): ambiente das APIs do TotalPass (homologação = staging deles)
+    ambiente: Mapped[str] = mapped_column(String(12), default="producao", server_default="producao")
 
 
 class TotalpassEvento(Base, CodigoLegado):
@@ -108,3 +110,37 @@ class TotalpassEvento(Base, CodigoLegado):
         Index("ix_totalpass_evento_slot_id", "slot_id"),
         Index("ix_totalpass_evento_recebido_em", "recebido_em"),
     )
+
+
+class TotalpassCheckin(Base):
+    """Check-in feito pelo aluno no app do TotalPass (webhook `CHECK_IN_CREATED`), validado pela recepção.
+
+    `endpoint_cifrado` é a URL de validação do TotalPass (carrega um token de uso único): fica cifrada.
+    `status`: pendente | validado | expirado | ignorado | erro.
+    """
+
+    __tablename__ = "totalpass_checkin"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    config_id: Mapped[int | None] = mapped_column(ForeignKey("totalpass_config.id", ondelete="SET NULL"))
+    unidade_id: Mapped[int] = mapped_column(ForeignKey("unidade.id", ondelete="CASCADE"))
+    aluno_id: Mapped[int | None] = mapped_column(ForeignKey("aluno.id", ondelete="SET NULL"))
+    aluno_novo: Mapped[bool] = mapped_column(Boolean, default=False)  # pré-cadastro criado por este check-in
+    nome: Mapped[str] = mapped_column(String(150))
+    documento: Mapped[str | None] = mapped_column(String(20))
+    email: Mapped[str | None] = mapped_column(String(200))
+    telefone: Mapped[str | None] = mapped_column(String(30))
+    codigo_usuario: Mapped[str | None] = mapped_column(String(60))
+    plano: Mapped[str | None] = mapped_column(String(60))
+    iniciado_em: Mapped[datetime] = mapped_column(UtcDateTime())
+    expira_em: Mapped[datetime | None] = mapped_column(UtcDateTime())
+    endpoint_cifrado: Mapped[str | None] = mapped_column(Text)
+    chave: Mapped[str] = mapped_column(String(64), unique=True)  # sha256 do endpoint: idempotência
+    status: Mapped[str] = mapped_column(String(12), default="pendente")
+    recebido_em: Mapped[datetime] = mapped_column(UtcDateTime())
+    validado_em: Mapped[datetime | None] = mapped_column(UtcDateTime())
+    validado_por_id: Mapped[int | None] = mapped_column(ForeignKey("usuario.id", ondelete="SET NULL"))
+    erro: Mapped[str | None] = mapped_column(String(300))
+    payload: Mapped[Any] = mapped_column(JSON)
+
+    __table_args__ = (Index("ix_totalpass_checkin_iniciado_em", "iniciado_em"),)

@@ -14,6 +14,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
 )
+from sqlalchemy import false as sa_false
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.db import Base, Timestamped, UtcDateTime
@@ -69,6 +70,8 @@ class Aluno(Base, Timestamped, CodigoLegado):
     profissao_id: Mapped[int | None] = mapped_column(ForeignKey("profissao.id", ondelete="SET NULL"))
     unidade_id: Mapped[int] = mapped_column(ForeignKey("unidade.id"), index=True)
     cpf_pagador_recibo: Mapped[str | None] = mapped_column(String(11))  # quem paga, quando não é o aluno
+    # pré-cadastro: criado automaticamente (ex.: check-in do TotalPass); some quando a equipe salva a ficha
+    pre_cadastro: Mapped[bool] = mapped_column(Boolean, default=False, server_default=sa_false())
     # termo de uso de imagem
     termo_uso_id: Mapped[int | None] = mapped_column(ForeignKey("termo_uso.id", ondelete="SET NULL"))
     termo_aceite_em: Mapped[datetime | None] = mapped_column(UtcDateTime())

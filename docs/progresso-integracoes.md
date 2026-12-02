@@ -92,6 +92,14 @@ Todas exigem `X-API-Key: <token>` ou `Authorization: Bearer <token>`. Erros: `40
 - **Worker**: `tarefas.py` registra `totalpass-sincronizar` (15 min); nada roda se nenhuma unidade ligar a sincronização.
 - Variável opcional `TOTALPASS_BOOKING_BASE_URL` (padrão `https://booking-api.totalpass.com`); não é segredo.
 
+## TotalPass: check-in e pré-cadastro (02/12/2026)
+- Docs oficiais: dev.totalpass.com. Duas APIs: reservas (`booking-api`) e check-in (`gym-service-api`); ambiente **Produção** ou **Homologação** (staging) escolhido na tela; migração `0002_totalpass_checkin`.
+- Webhook `CHECK_IN_CREATED` -> tabela `totalpass_checkin` (URL de confirmação cifrada; idempotente por ela). Aluno com CPF novo vira **pré-cadastro** (`aluno.pre_cadastro`, some quando a ficha é salva pelo formulário).
+- Home: bloco "Check-ins TotalPass de hoje" (atualiza a cada 20 s) com Validar/Ignorar (`aulas.ver`/`aulas.operar`; Professor não vê). Validar = POST na URL `endpoint` do payload (só https *.totalpass.com, contra SSRF).
+- O TotalPass não documenta cabeçalho de autenticação no webhook: o token vai na URL (`?token=`), cadastrada pelo botão "Registrar webhook no TotalPass" (check-in: create/update; reservas: subscribe). O cabeçalho `X-Totalpass-Token` continua aceito.
+- Sincronização de reservas: lê o formato real do `GET /partner/slot` (`_id`, `slotDate`, `startTime`, `place.id`); removido o parâmetro não documentado `placeId`.
+- A confirmar com o TotalPass: se o token na query da URL é preservado na entrega; host de produção do `endpoint` de confirmação.
+
 ## Dúvidas para o Jefferson
 1. A API externa devolve CPF e e-mail completos do aluno (compatível com o antigo). Quer **mascarar o CPF** (ou remover) para os integradores?
 2. Cada integrador precisará de um **token novo** (os antigos não migram o valor). Quer manter o valor antigo? Só seria possível trazendo o valor do banco antigo no ETL (contra a decisão de não migrar segredos).

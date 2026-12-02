@@ -183,6 +183,7 @@ class AlunoOut(Schema):
     atualizado_em: datetime
     aulas_reservadas: int = 0
     vinculos: Vinculos
+    pre_cadastro: bool = False  # criado automaticamente (TotalPass): falta completar a ficha
 
 
 class DocumentoOut(Schema):

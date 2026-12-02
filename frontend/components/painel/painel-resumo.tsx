@@ -32,6 +32,7 @@ import { useBrand } from "@/lib/brand";
 import { moeda, numero } from "@/lib/format";
 import type { ResumoPainel } from "@/lib/tipos-painel";
 
+import { CheckinsTotalpass } from "./checkins-totalpass";
 import { GraficoAulasPorMes } from "./graficos-painel";
 import {
   ItemAlerta,
@@ -125,6 +126,8 @@ export function PainelResumo() {
           <ListaPassos passos={r.primeiros_passos.passos} />
         </Secao>
       )}
+
+      <CheckinsTotalpass />
 
       <Kpis r={r} carregando={carregando} />
 

@@ -150,7 +150,7 @@ def test_testar_conexao_ok(client, full, cfg_url, configurado):
     srv = instalar(Servidor())
     r = client.post(cfg_url + "/testar", headers=full)
     assert r.status_code == 200 and "OK" in r.json()["mensagem"]
-    assert [c.url.path for c in srv.chamadas] == ["/partner/auth"]
+    assert [c.url.path for c in srv.chamadas] == ["/partner/auth", "/partner/auth"]  # reservas e check-in
     assert str(srv.chamadas[0].url).startswith(BASE)
 
 
@@ -196,7 +196,7 @@ def test_sincronizar_processa_slots_do_dia(client, db, full, cfg_url, configurad
     chamada = srv.chamadas[1]
     assert chamada.url.path == "/partner/slot"
     assert chamada.url.params["slotDateFrom"] == chamada.url.params["slotDateTo"] == hoje().isoformat()
-    assert chamada.url.params["placeId"] == "PLACE-1"
+    assert "placeId" not in chamada.url.params  # parâmetro não documentado: removido
     db.expire_all()
     assert total(db, Reserva) == 2 and {e.origem for e in db.scalars(select(TotalpassEvento))} == {"sync"}
     cfg = db.scalar(select(TotalpassConfig))

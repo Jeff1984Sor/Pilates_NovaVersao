@@ -301,6 +301,8 @@ def atualizar_aluno(ctx: Contexto, a: Aluno, dados: sc.AlunoIn) -> Aluno:
         _sincronizar_telefones(db, a, dados.telefones)
     if dados.endereco is not None:
         _sincronizar_endereco(db, a, dados.endereco)
+    if dados.telefones is not None or dados.endereco is not None:
+        a.pre_cadastro = False  # a equipe salvou a ficha completa: deixa de ser pré-cadastro
     db.flush()
     depois = _foto_da_auditoria(db, a)
     ant, dep = audit.diff(antes, depois)
@@ -393,6 +395,7 @@ def aluno_out(ctx: Contexto, a: Aluno) -> sc.AlunoOut:
         endereco=sc.EnderecoOut(cep=e.cep, logradouro=e.logradouro, numero=e.numero, bairro=e.bairro, cidade=e.cidade) if e else None,
         termo_assinado_em=a.termo_assinado_em, criado_em=a.criado_em, atualizado_em=a.atualizado_em,
         aulas_reservadas=_aulas_reservadas(db, a.id), vinculos=quantidade_vinculos(db, a.id),
+        pre_cadastro=bool(a.pre_cadastro),
     )
 
 

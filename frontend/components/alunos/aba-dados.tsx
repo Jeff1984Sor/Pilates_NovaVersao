@@ -133,7 +133,13 @@ export function AbaDados({ alunoId }: { alunoId: number }) {
             <Pill tom={a.status === "ATIVO" ? "success" : "neutral"}>{a.status === "ATIVO" ? "Ativo" : "Inativo"}</Pill>
             {a.autoriza_imagem ? <Pill tom="info">Imagem autorizada</Pill> : <Pill>Sem autorização de imagem</Pill>}
             {a.sem_cpf && <Pill tom="warning">Sem CPF</Pill>}
+            {a.pre_cadastro && <Pill tom="warning">Pré-cadastro</Pill>}
           </div>
+          {a.pre_cadastro && (
+            <p className="pt-1 text-xs text-warning-ink">
+              Criado pelo check-in do TotalPass. Clique em Editar cadastro, complete telefone e endereço e salve.
+            </p>
+          )}
         </div>
         <div className="flex flex-wrap gap-2">
           {podeEditar && (

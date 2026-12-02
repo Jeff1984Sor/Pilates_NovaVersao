@@ -54,6 +54,7 @@ class TotalpassConfigOut(Base):
     somente_dia: bool
     servico_padrao_id: int | None
     sync_ativo: bool
+    ambiente: Literal["producao", "homologacao"] = "producao"
     sync_ultimo_em: datetime | None
     sync_ultimo_resumo: str | None
     partner_api_key: SegredoOut
@@ -79,6 +80,7 @@ class TotalpassConfigIn(Base):
     somente_dia: bool = True
     servico_padrao_id: int | None = None
     sync_ativo: bool = False
+    ambiente: Literal["producao", "homologacao"] = "producao"
     # somente escrita: ausente/vazio = manter. Para apagar, liste o nome em `limpar`.
     partner_api_key: str | None = Field(default=None, max_length=200)
     place_api_key: str | None = Field(default=None, max_length=200)
@@ -129,3 +131,28 @@ class ListaEventosOut(Base):
     pagina: int
     por_pagina: int
     itens: list[EventoOut]
+
+
+# ------------------------------------------------------------------------------------------------ check-ins
+class CheckinOut(Base):
+    id: int
+    nome: str
+    aluno_id: int | None
+    aluno_novo: bool  # o pré-cadastro nasceu deste check-in
+    pre_cadastro: bool  # o aluno ainda está em pré-cadastro (ficha não completada)
+    documento_mascarado: str | None
+    plano: str | None
+    unidade_nome: str | None
+    iniciado_em: datetime
+    expira_em: datetime | None
+    status: Literal["pendente", "validado", "expirado", "ignorado", "erro"]
+    validado_em: datetime | None
+    validado_por: str | None
+    erro: str | None
+
+
+class ListaCheckinsOut(Base):
+    dia: date
+    configurado: bool  # há TotalPass ativo em alguma unidade (a home só mostra o bloco nesse caso)
+    pendentes: int
+    itens: list[CheckinOut]

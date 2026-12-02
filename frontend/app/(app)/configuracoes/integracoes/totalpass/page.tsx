@@ -20,6 +20,7 @@ import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { dataHora } from "@/lib/format";
 import type {
+  AmbienteTotalpass,
   EventoTotalpass,
   ListaEventos,
   ResultadoEvento,
@@ -56,6 +57,7 @@ function Formulario({ cfg, servicos, caminho }: { cfg: TotalpassConfig; servicos
     somente_dia: cfg.somente_dia,
     servico_padrao_id: cfg.servico_padrao_id ? String(cfg.servico_padrao_id) : "",
     sync_ativo: cfg.sync_ativo,
+    ambiente: cfg.ambiente,
   });
   const [seg, setSeg] = useState<Record<SegredoNome, string>>({ partner_api_key: "", place_api_key: "", webhook_token: "" });
   const [remover, setRemover] = useState<Record<SegredoNome, boolean>>({ partner_api_key: false, place_api_key: false, webhook_token: false });
@@ -79,6 +81,7 @@ function Formulario({ cfg, servicos, caminho }: { cfg: TotalpassConfig; servicos
         somente_dia: f.somente_dia,
         servico_padrao_id: f.servico_padrao_id ? Number(f.servico_padrao_id) : null,
         sync_ativo: f.sync_ativo,
+        ambiente: f.ambiente,
         limpar: (Object.keys(remover) as SegredoNome[]).filter((k) => remover[k]),
       };
       (Object.keys(seg) as SegredoNome[]).forEach((k) => {
@@ -95,6 +98,13 @@ function Formulario({ cfg, servicos, caminho }: { cfg: TotalpassConfig; servicos
   const testar = useMutation({
     mutationFn: () => api.post<{ mensagem: string }>(`${rota}/testar`),
     onSuccess: (r) => toast.success(r.mensagem),
+  });
+  const registrar = useMutation({
+    mutationFn: () => api.post<{ mensagem: string }>(`${rota}/registrar-webhook`),
+    onSuccess: (r) => {
+      toast.success("Webhook registrado no TotalPass", { description: r.mensagem });
+      qc.invalidateQueries({ queryKey: ["totalpass-tela"] });
+    },
   });
   const gerar = useMutation({
     mutationFn: () => api.post<WebhookTokenOut>(`${rota}/token-webhook`),
@@ -164,6 +174,12 @@ function Formulario({ cfg, servicos, caminho }: { cfg: TotalpassConfig; servicos
             <Field label="Identificador da unidade no TotalPass (place id)" dica="Usado para reconhecer de qual unidade vem cada evento.">
               <Input value={f.place_id} onChange={(e) => set("place_id", e.target.value)} maxLength={120} />
             </Field>
+            <Field label="Ambiente do TotalPass" dica="Homologação = ambiente de testes do TotalPass (unidade de teste). Use Produção depois da validação.">
+              <NativeSelect value={f.ambiente} onChange={(e) => set("ambiente", e.target.value as AmbienteTotalpass)}>
+                <option value="producao">Produção</option>
+                <option value="homologacao">Homologação (testes)</option>
+              </NativeSelect>
+            </Field>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <Button type="button" variant="outline" disabled={!editar || !cfg.configurada || testar.isPending} onClick={() => testar.mutate()}>
@@ -177,7 +193,15 @@ function Formulario({ cfg, servicos, caminho }: { cfg: TotalpassConfig; servicos
           <h3 className="flex items-center gap-2 text-sm font-semibold">
             <Webhook className="size-4 text-info-ink" /> Webhook (o TotalPass avisa o sistema)
           </h3>
-          <Field label="Endereço para cadastrar no painel do TotalPass" dica="Método POST. O TotalPass precisa enviar o token abaixo no cabeçalho X-Totalpass-Token.">
+          <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-muted/40 p-3">
+            <Button type="button" disabled={!editar || !chavesOk || registrar.isPending} onClick={() => registrar.mutate()}>
+              {registrar.isPending ? <Loader2 className="animate-spin" /> : <Webhook />} Registrar webhook no TotalPass
+            </Button>
+            <span className="min-w-0 flex-1 text-xs text-muted-foreground">
+              Cadastra no TotalPass o endereço deste sistema para receber os check-ins (e as reservas). Salve as chaves e o ambiente antes.
+            </span>
+          </div>
+          <Field label="Endereço do webhook (para conferência)" dica="Método POST. O registro automático acima já envia o endereço com o token (?token=...), porque o TotalPass não manda cabeçalho próprio.">
             <div className="flex items-center gap-2">
               <Input readOnly value={url} className="font-mono text-xs" onFocus={(e) => e.currentTarget.select()} />
               <Button type="button" variant="outline" size="icon" aria-label="Copiar endereço" onClick={() => copiar(url)}>

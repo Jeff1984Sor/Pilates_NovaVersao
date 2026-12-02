@@ -7,6 +7,7 @@ Segredos: cifrados (`totalpass.cifrar`), somente escrita; a auditoria registra Q
 from __future__ import annotations
 
 import secrets
+from datetime import date, datetime, time, timedelta
 
 from fastapi import HTTPException
 from sqlalchemy import func, select
@@ -14,12 +15,13 @@ from sqlalchemy import func, select
 from app.core import audit
 from app.core.deps import Contexto
 from app.domain.documentos import so_digitos
+from app.modules.alunos.models import Aluno
 from app.modules.cadastros.models import IntegracaoToken, TipoServico, Unidade
 from app.modules.integracoes import schemas as sc
 from app.modules.integracoes import tokens, totalpass
-from app.modules.integracoes.models import TotalpassConfig, TotalpassEvento
+from app.modules.integracoes.models import TotalpassCheckin, TotalpassConfig, TotalpassEvento
 
-CAMPOS_PUBLICOS = ("ativo", "place_id", "criar_aluno_automatico", "somente_dia", "servico_padrao_id", "sync_ativo")
+CAMPOS_PUBLICOS = ("ativo", "place_id", "criar_aluno_automatico", "somente_dia", "servico_padrao_id", "sync_ativo", "ambiente")
 SEGREDOS = ("partner_api_key", "place_api_key", "webhook_token")
 
 
@@ -94,7 +96,7 @@ def _config_out(u: Unidade, c: TotalpassConfig | None) -> sc.TotalpassConfigOut:
         unidade_id=u.id, unidade_nome=u.nome, configurada=c is not None, ativo=c.ativo if c else True,
         place_id=c.place_id if c else None, criar_aluno_automatico=c.criar_aluno_automatico if c else True,
         somente_dia=c.somente_dia if c else True, servico_padrao_id=c.servico_padrao_id if c else None,
-        sync_ativo=bool(c and c.sync_ativo), sync_ultimo_em=c.sync_ultimo_em if c else None,
+        sync_ativo=bool(c and c.sync_ativo), ambiente=(c.ambiente if c and c.ambiente else "producao"), sync_ultimo_em=c.sync_ultimo_em if c else None,
         sync_ultimo_resumo=c.sync_ultimo_resumo if c else None,
         partner_api_key=seg(c.partner_api_key_cifrado if c else None), place_api_key=seg(c.place_api_key_cifrado if c else None),
         webhook_token=seg(c.webhook_token_cifrado if c else None),
@@ -119,7 +121,8 @@ def config_da_unidade(ctx: Contexto, unidade_id: int, *, criar: bool = False) ->
         raise erro(404, "Unidade não encontrada.")
     c = ctx.db.scalar(select(TotalpassConfig).where(TotalpassConfig.unidade_id == unidade_id))
     if c is None and criar:
-        c = TotalpassConfig(unidade_id=unidade_id, ativo=True, criar_aluno_automatico=True, somente_dia=True, sync_ativo=False)
+        c = TotalpassConfig(unidade_id=unidade_id, ativo=True, criar_aluno_automatico=True, somente_dia=True, sync_ativo=False,
+                            ambiente="producao")
         ctx.db.add(c)
         ctx.db.flush()
     return u, c
@@ -137,7 +140,7 @@ def totalpass_salvar(ctx: Contexto, unidade_id: int, dados: sc.TotalpassConfigIn
     antes = _fotografia(c)
     if dados.servico_padrao_id is not None and ctx.db.get(TipoServico, dados.servico_padrao_id) is None:
         raise erro(422, "Serviço padrão não encontrado.")
-    for campo in ("ativo", "criar_aluno_automatico", "somente_dia", "servico_padrao_id", "sync_ativo"):
+    for campo in ("ativo", "criar_aluno_automatico", "somente_dia", "servico_padrao_id", "sync_ativo", "ambiente"):
         setattr(c, campo, getattr(dados, campo))
     c.place_id = (dados.place_id or "").strip() or None
     alterados = []
@@ -250,3 +253,111 @@ def totalpass_eventos(ctx: Contexto, *, resultado: str | None, pagina: int, por_
     itens = ctx.db.scalars(consulta.order_by(TotalpassEvento.recebido_em.desc(), TotalpassEvento.id.desc())
                            .offset((pagina - 1) * por_pagina).limit(por_pagina))
     return sc.ListaEventosOut(total=total, pagina=pagina, por_pagina=por_pagina, itens=[evento_out(e) for e in itens])
+
+
+# ------------------------------------------------------------------------------------------------ TotalPass: webhook
+def _url_webhook(token: str) -> str:
+    from urllib.parse import quote
+
+    from app.core.config import settings
+
+    return f"{settings.frontend_url.rstrip('/')}/api/webhooks/totalpass?token={quote(token, safe='')}"
+
+
+def totalpass_registrar_webhook(ctx: Contexto, unidade_id: int) -> str:
+    """Cadastra no TotalPass a URL deste sistema (com o token do webhook). Gera o token se ainda não houver."""
+    u, c = config_da_unidade(ctx, unidade_id)
+    if c is None:
+        raise erro(409, "Salve a configuração do TotalPass antes de registrar o webhook.")
+    token = totalpass.decifrar(c.webhook_token_cifrado)
+    gerado = False
+    if not token:
+        token = "tpw_" + secrets.token_urlsafe(32)
+        c.webhook_token_cifrado = totalpass.cifrar(token)
+        gerado = True
+    try:
+        feito = totalpass.registrar_webhooks(c, _url_webhook(token))
+    except totalpass.ErroTotalpass as e:
+        ctx.db.rollback()
+        raise erro(502, str(e)) from None
+    ctx.auditar("totalpass.registrar_webhook", "totalpass_config", c.id,
+                descricao=f"Webhook registrado no TotalPass ({u.nome}, {c.ambiente})" + (" com token novo" if gerado else ""))
+    ctx.db.commit()
+    return " ".join(feito)
+
+
+# ------------------------------------------------------------------------------------------------ TotalPass: check-ins
+def _negar_professor(ctx: Contexto) -> None:
+    if ctx.somente_proprias_aulas():
+        raise erro(403, "Check-ins do TotalPass são da recepção.")
+
+
+def checkin_out(ctx: Contexto, c: TotalpassCheckin, *, agora: datetime | None = None) -> sc.CheckinOut:
+    from app.core.models import Usuario
+
+    aluno = ctx.db.get(Aluno, c.aluno_id) if c.aluno_id else None
+    unidade = ctx.db.get(Unidade, c.unidade_id)
+    quem = ctx.db.get(Usuario, c.validado_por_id) if c.validado_por_id else None
+    return sc.CheckinOut(
+        id=c.id, nome=aluno.nome if aluno else c.nome, aluno_id=c.aluno_id, aluno_novo=c.aluno_novo,
+        pre_cadastro=bool(aluno and aluno.pre_cadastro), documento_mascarado=_mascarar_documento(c.documento),
+        plano=c.plano, unidade_nome=unidade.nome if unidade else None, iniciado_em=c.iniciado_em, expira_em=c.expira_em,
+        status=totalpass.status_atual(c, agora), validado_em=c.validado_em, validado_por=quem.nome if quem else None,
+        erro=c.erro,
+    )
+
+
+def checkins_listar(ctx: Contexto, dia: date | None) -> sc.ListaCheckinsOut:
+    from app.core.db import agora as agora_utc
+    from app.domain.financeiro import hoje_de_negocio
+
+    _negar_professor(ctx)
+    agora = agora_utc()
+    dia = dia or hoje_de_negocio(agora)
+    inicio = datetime.combine(dia, time.min, tzinfo=totalpass.FUSO)
+    fim = inicio + timedelta(days=1)
+    itens = list(ctx.db.scalars(select(TotalpassCheckin).where(
+        TotalpassCheckin.iniciado_em >= inicio, TotalpassCheckin.iniciado_em < fim,
+    ).order_by(TotalpassCheckin.iniciado_em.desc(), TotalpassCheckin.id.desc()).limit(200)))
+    saida = [checkin_out(ctx, c, agora=agora) for c in itens]
+    configurado = ctx.db.scalar(select(func.count()).select_from(TotalpassConfig).where(TotalpassConfig.ativo.is_(True))) or 0
+    return sc.ListaCheckinsOut(dia=dia, configurado=bool(configurado) or bool(saida),
+                               pendentes=sum(1 for c in saida if c.status == "pendente"), itens=saida)
+
+
+def _checkin(ctx: Contexto, checkin_id: int) -> TotalpassCheckin:
+    _negar_professor(ctx)
+    c = ctx.db.get(TotalpassCheckin, checkin_id)
+    if c is None:
+        raise erro(404, "Check-in não encontrado.")
+    return c
+
+
+def checkin_validar(ctx: Contexto, checkin_id: int) -> sc.CheckinOut:
+    c = _checkin(ctx, checkin_id)
+    atual = totalpass.status_atual(c)
+    if atual == "validado":
+        return checkin_out(ctx, c)
+    if atual == "expirado":
+        raise erro(409, "O prazo deste check-in acabou. Peça ao aluno para fazer um novo check-in no app do TotalPass.")
+    cfg = ctx.db.get(TotalpassConfig, c.config_id) if c.config_id else None
+    try:
+        totalpass.validar_checkin(c, cfg)
+    except totalpass.ErroTotalpass as e:
+        ctx.auditar("totalpass.checkin_validar", "totalpass_checkin", c.id, descricao=f"Validação recusada: {c.nome} ({e})")
+        ctx.db.commit()
+        raise erro(409 if c.status == "expirado" else 502, str(e)) from None
+    c.validado_por_id = ctx.usuario.id
+    ctx.auditar("totalpass.checkin_validar", "totalpass_checkin", c.id, descricao=f"Check-in validado: {c.nome}")
+    ctx.db.commit()
+    return checkin_out(ctx, c)
+
+
+def checkin_ignorar(ctx: Contexto, checkin_id: int) -> sc.CheckinOut:
+    c = _checkin(ctx, checkin_id)
+    if c.status == "validado":
+        raise erro(409, "Check-in já validado no TotalPass.")
+    c.status = "ignorado"
+    ctx.auditar("totalpass.checkin_ignorar", "totalpass_checkin", c.id, descricao=f"Check-in ignorado: {c.nome}")
+    ctx.db.commit()
+    return checkin_out(ctx, c)

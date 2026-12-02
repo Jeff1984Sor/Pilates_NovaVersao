@@ -17,6 +17,8 @@ export interface TokenApiComValor extends TokenApi {
   valor: string;
 }
 
+export type AmbienteTotalpass = "producao" | "homologacao";
+
 export interface Segredo {
   definido: boolean;
   final: string | null;
@@ -32,6 +34,7 @@ export interface TotalpassConfig {
   somente_dia: boolean;
   servico_padrao_id: number | null;
   sync_ativo: boolean;
+  ambiente: AmbienteTotalpass;
   sync_ultimo_em: string | null;
   sync_ultimo_resumo: string | null;
   partner_api_key: Segredo;
@@ -54,6 +57,7 @@ export interface TotalpassConfigIn {
   somente_dia: boolean;
   servico_padrao_id: number | null;
   sync_ativo: boolean;
+  ambiente: AmbienteTotalpass;
   partner_api_key?: string | null;
   place_api_key?: string | null;
   webhook_token?: string | null;
@@ -100,4 +104,30 @@ export interface ListaEventos {
 export interface WebhookTokenOut {
   valor: string;
   final: string;
+}
+
+export type StatusCheckin = "pendente" | "validado" | "expirado" | "ignorado" | "erro";
+
+export interface CheckinTotalpass {
+  id: number;
+  nome: string;
+  aluno_id: number | null;
+  aluno_novo: boolean;
+  pre_cadastro: boolean;
+  documento_mascarado: string | null;
+  plano: string | null;
+  unidade_nome: string | null;
+  iniciado_em: string;
+  expira_em: string | null;
+  status: StatusCheckin;
+  validado_em: string | null;
+  validado_por: string | null;
+  erro: string | null;
+}
+
+export interface ListaCheckins {
+  dia: string;
+  configurado: boolean;
+  pendentes: number;
+  itens: CheckinTotalpass[];
 }
