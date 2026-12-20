@@ -13,7 +13,7 @@ import hmac
 from datetime import date
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request
+from fastapi import APIRouter, BackgroundTasks, Body, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -165,6 +165,7 @@ def webhook_totalpass(
     db: Annotated[Session, Depends(get_db)],
     config_ids: Annotated[list[int], Depends(autenticar_webhook)],
     payload: Annotated[dict[str, Any], Body()],
+    tarefas: BackgroundTasks,
 ):
     configs = list(db.scalars(select(TotalpassConfig).where(TotalpassConfig.id.in_(config_ids)).order_by(TotalpassConfig.id)))
     place = totalpass.place_do_payload(payload)
@@ -181,8 +182,14 @@ def webhook_totalpass(
             checkin, novo = totalpass.processar_checkin(db, cfg, payload)
         except totalpass.ErroTotalpass as exc:
             return JSONResponse({"detail": str(exc), "error": str(exc)}, status_code=400)
+        if novo and cfg.validar_checkin_automatico:
+            # confirma depois de responder: o TotalPass recebe o 200 do webhook primeiro
+            tarefas.add_task(totalpass.validar_em_segundo_plano, checkin.id)
         return {"ok": True, "checkin_id": checkin.id, "duplicado": not novo}
     r = totalpass.processar_payload(db, cfg, payload, origem="webhook")
+    if r.resultado in ("processado", "erro") and totalpass.url_confirmacao(payload):
+        # o TotalPass espera a confirmação (ou recusa) da reserva em até 5 minutos
+        tarefas.add_task(totalpass.confirmar_reserva_em_segundo_plano, r.evento_id)
     if r.resultado == "duplicado":
         return {"ok": True, "duplicado": True, "reserva_id": r.reserva_id}
     if r.resultado == "descartado":

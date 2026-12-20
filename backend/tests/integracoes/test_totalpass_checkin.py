@@ -73,7 +73,7 @@ def instalar(s: Servidor) -> Servidor:
 def tp(client, db, base, full):
     r = client.put(f"/api/integracoes/totalpass/{base.unidade.id}", headers=full, json={
         "ativo": True, "place_id": "PLACE-1", "criar_aluno_automatico": False, "somente_dia": True, "ambiente": "homologacao",
-        "partner_api_key": CHAVE_PARCEIRO, "place_api_key": CHAVE_UNIDADE})
+        "validar_checkin_automatico": False, "partner_api_key": CHAVE_PARCEIRO, "place_api_key": CHAVE_UNIDADE})
     assert r.status_code == 200 and r.json()["ambiente"] == "homologacao", r.text
     tok = client.post(f"/api/integracoes/totalpass/{base.unidade.id}/token-webhook", headers=full).json()["valor"]
     return type("TP", (), {"unidade": base.unidade, "token": tok, "full": full})
@@ -253,3 +253,116 @@ def test_slot_no_formato_real_da_api():
     assert totalpass.place_do_payload(p) == "p1"
     from datetime import date, time
     assert totalpass._data_e_hora(p) == (date(2026, 12, 3), time(7, 30))  # sem virar o dia anterior pelo fuso
+
+
+# ------------------------------------------------------------------------------------------------ validação automática
+def test_validacao_automatica_confirma_assim_que_chega(client, db, tp, full, secretaria):
+    s = instalar(Servidor())
+    r = client.put(f"/api/integracoes/totalpass/{tp.unidade.id}", headers=full, json={
+        "ativo": True, "place_id": "PLACE-1", "ambiente": "homologacao", "validar_checkin_automatico": True})
+    assert r.status_code == 200 and r.json()["validar_checkin_automatico"] is True
+    assert receber(client, tp, checkin()).status_code == 200
+    confirmacoes = [c for c in s.chamadas if "webhook_confirmations" in c.url.path]
+    assert len(confirmacoes) == 1 and confirmacoes[0].method == "POST"
+    item = client.get(LISTA, headers=secretaria).json()["itens"][0]
+    assert item["status"] == "validado" and item["validado_por"] is None  # foi o sistema
+    # o mesmo check-in de novo não confirma outra vez
+    receber(client, tp, checkin())
+    assert len([c for c in s.chamadas if "webhook_confirmations" in c.url.path]) == 1
+
+
+def test_validacao_automatica_recusada_fica_para_a_recepcao(client, db, tp, full, secretaria):
+    instalar(Servidor(404, {"message": "not found"}))
+    client.put(f"/api/integracoes/totalpass/{tp.unidade.id}", headers=full, json={
+        "ativo": True, "place_id": "PLACE-1", "ambiente": "homologacao", "validar_checkin_automatico": True})
+    assert receber(client, tp, checkin()).status_code == 200  # o webhook responde OK mesmo assim
+    item = client.get(LISTA, headers=secretaria).json()["itens"][0]
+    assert item["status"] == "erro" and "não encontrou" in item["erro"]
+
+
+def test_sem_validacao_automatica_nao_chama_o_totalpass(client, db, tp):
+    s = instalar(Servidor())
+    receber(client, tp, checkin())
+    assert not s.chamadas and db.scalar(select(TotalpassCheckin.status)) == "pendente"
+
+
+def test_endpoint_do_sandbox_do_portal_e_aceito():
+    assert totalpass.endpoint_valido("https://developers-api.totalpass.com/sandbox/webhook-confirmations/abc")
+
+
+def test_registrar_webhook_entende_a_lista_real_da_api(client, tp, full):
+    class ListaReal(Servidor):
+        def __call__(self, r):
+            if r.url.path == "/partner/webhook/get":
+                self.chamadas.append(r)
+                return httpx.Response(200, json=[{"id": 1, "url": "https://antigo", "webhookType": "CHECKIN"}])
+            return super().__call__(r)
+    s = instalar(ListaReal())
+    r = client.post(f"/api/integracoes/totalpass/{tp.unidade.id}/registrar-webhook", headers=full)
+    assert r.status_code == 200 and "atualizado" in r.json()["mensagem"]
+    assert not any(c.url.path == "/partner/webhook/create" for c in s.chamadas)
+
+
+# ------------------------------------------------------------------------------------------------ reserva: confirmar no TotalPass
+SANDBOX = "https://developers-api.totalpass.com/sandbox"
+
+
+class ServidorReserva(Servidor):
+    def __call__(self, r):
+        if "/partner/slot/confirmSlot/" in r.url.path:
+            self.chamadas.append(r)
+            if r.headers.get("authorization") != "Bearer jwt-sintetico":
+                return httpx.Response(401, json={})
+            return httpx.Response(200, json={"status": json.loads(r.content)["state"]})
+        return super().__call__(r)
+
+
+def reserva(cpf=CPF1, *, url=None, titulo="Pilates", slot="slot-r1"):
+    from tests.integracoes.test_totalpass_webhook import payload
+    p = payload(cpf, titulo=titulo, slot=slot, place="PLACE-1")
+    p["slot"]["confirmation_url"] = url if url is not None else f"https://booking-api.totalpass.com/partner/slot/confirmSlot/{slot}"
+    return p
+
+
+def confirmacoes(s):
+    return [json.loads(c.content) for c in s.chamadas if "confirmSlot" in c.url.path]
+
+
+def test_reserva_aceita_e_confirmada_no_totalpass(client, db, tp, full):
+    s = instalar(ServidorReserva())
+    client.put(f"/api/integracoes/totalpass/{tp.unidade.id}", headers=full, json={
+        "ativo": True, "place_id": "PLACE-1", "criar_aluno_automatico": True, "ambiente": "homologacao"})
+    r = receber(client, tp, reserva())
+    assert r.status_code == 200, r.text
+    assert confirmacoes(s) == [{"state": "confirmed"}]
+
+
+def test_reserva_recusada_avisa_o_totalpass(client, db, tp):
+    s = instalar(ServidorReserva())
+    r = receber(client, tp, reserva(titulo="Servico Inexistente"))  # sem serviço padrão: o sistema recusa
+    assert r.status_code == 400
+    assert confirmacoes(s) == [{"state": "denied", "reason": "denied_by_gym"}]
+
+
+def test_reserva_do_teste_do_portal_confirma_sem_mexer_na_agenda(client, db, tp):
+    from app.modules.agenda.models import AulaSessao, Reserva
+    s = instalar(ServidorReserva())
+    p = reserva(titulo="Yoga", url=f"{SANDBOX}/partner/slot/confirmSlot/b3ab13712a84d662f1c02b73")
+    p["slot"]["date"] = "2099-01-01T21:00:00.000Z"  # nem o "somente hoje" impede: é teste
+    assert receber(client, tp, p).status_code == 200
+    assert confirmacoes(s) == [{"state": "confirmed"}]
+    assert total(db, AulaSessao) == 0 and total(db, Reserva) == 0 and total(db, Aluno) == 0
+
+
+def test_checkin_do_teste_do_portal_nao_cria_pre_cadastro(client, db, tp):
+    receber(client, tp, checkin(endpoint=f"{SANDBOX}/webhook-confirmations/abc"))
+    c = db.scalar(select(TotalpassCheckin))
+    assert c.aluno_id is None and c.erro is None and "teste do portal" in c.nome and total(db, Aluno) == 0
+
+
+def test_cancelamento_nao_responde_ao_totalpass(client, db, tp):
+    s = instalar(ServidorReserva())
+    p = reserva()
+    p["slot"]["status"] = "canceled"
+    receber(client, tp, p)
+    assert confirmacoes(s) == []

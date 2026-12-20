@@ -132,8 +132,10 @@ class ClienteTotalpass:
         existe = False
         if atual.status_code == 200 and atual.content:
             dados = atual.json()
-            hooks = dados.get("webhooks") if isinstance(dados, dict) else None
-            existe = any(isinstance(h, dict) and h.get("webhook_type") == "CHECKIN" for h in (hooks or []))
+            # a documentação diz {"webhooks": [...]}; a API real devolve a lista direto, com `webhookType`
+            hooks = dados.get("webhooks") if isinstance(dados, dict) else dados
+            existe = any(isinstance(h, dict) and (h.get("webhook_type") or h.get("webhookType")) == "CHECKIN"
+                         for h in (hooks if isinstance(hooks, list) else []))
         corpo = {"webhook_url": url, "webhook_type": "CHECKIN"}
         if existe:
             self._http.put(f"{self.gym_url}/partner/webhook/update", json=corpo, headers=self._auth(token)).raise_for_status()
@@ -144,6 +146,13 @@ class ClienteTotalpass:
     def assinar_webhook_reservas(self, token: str, url: str) -> None:
         self._http.post(f"{self.base_url}/partner/webhook/subscribe", json={"webhook_url": url},
                         headers=self._auth(token)).raise_for_status()
+
+    def confirmar_slot(self, token: str, url: str, estado: str, motivo: str | None = None) -> httpx.Response:
+        """`PUT /partner/slot/confirmSlot/{slotId}` (URL vinda em `slot.confirmation_url`): confirmed | denied."""
+        if not endpoint_valido(url):
+            raise ErroTotalpass("Endereço de confirmação da reserva inválido.")
+        corpo = {"state": estado, **({"reason": motivo} if motivo else {})}
+        return self._http.put(url, json=corpo, headers=self._auth(token))
 
     def validar_checkin(self, endpoint: str) -> httpx.Response:
         """POST na URL de confirmação recebida no check-in (só domínios do TotalPass: ver `endpoint_valido`)."""
@@ -160,6 +169,20 @@ def endpoint_valido(url: str) -> bool:
         return False
     host = (u.host or "").lower()
     return u.scheme == "https" and (host == "totalpass.com" or host.endswith(".totalpass.com")) and u.port in (None, 443)
+
+
+def eh_sandbox(url: str) -> bool:
+    """Evento de teste do portal do TotalPass (ex.: developers-api.totalpass.com/sandbox/...): não mexe na agenda."""
+    try:
+        u = httpx.URL(url)
+    except Exception:  # noqa: BLE001
+        return False
+    return endpoint_valido(url) and u.path.startswith("/sandbox/")
+
+
+def url_confirmacao(payload: dict) -> str:
+    slot = payload.get("slot") if isinstance(payload.get("slot"), dict) else {}
+    return _texto(slot.get("confirmation_url") or payload.get("confirmation_url"), 500)
 
 
 _fabrica: Callable[[], ClienteTotalpass] = ClienteTotalpass
@@ -422,6 +445,10 @@ def processar_payload(
     db.flush()
 
     resultado, reserva_id, mensagem = "erro", None, None
+    if eh_sandbox(url_confirmacao(payload)):
+        ev.resultado, ev.erro, ev.processado_em = "processado", "Teste do portal TotalPass: confirmado sem mexer na agenda.", agora_utc()
+        db.commit()
+        return Resultado(ev.id, "processado", None, ev.erro)
     try:
         with agenda.savepoint(db):
             resultado, reserva_id = _executar(db, cfg, payload, hoje=hoje, aplicar_somente_dia=aplicar_somente_dia)
@@ -525,17 +552,20 @@ def processar_checkin(db: Session, cfg: TotalpassConfig, payload: dict) -> tuple
         expira_em=_instante(info.get("expires_at")), endpoint_cifrado=cifrar(endpoint), chave=chave, status="pendente",
         recebido_em=agora, aluno_novo=False, payload={**payload, "endpoint": "(cifrado)"},
     )
+    sandbox = eh_sandbox(endpoint)
     try:
         with agenda.savepoint(db):
-            aluno = _achar_aluno(db, cpf)
-            if aluno is None and cpf and validar_cpf(cpf):
+            aluno = None if sandbox else _achar_aluno(db, cpf)
+            if aluno is None and not sandbox and cpf and validar_cpf(cpf):
                 aluno = _criar_aluno(db, cfg, user, cpf)
                 c.aluno_novo = True
             c.aluno_id = aluno.id if aluno else None
     except Exception:  # noqa: BLE001 - o check-in fica registrado mesmo se o pré-cadastro falhar
         log.exception("Falha ao achar/criar o aluno do check-in do TotalPass")
         c.aluno_id, c.aluno_novo = None, False
-    if c.aluno_id is None:
+    if sandbox:
+        c.nome = f"{c.nome} (teste do portal TotalPass)"[:150]
+    elif c.aluno_id is None:
         c.erro = "Aluno sem CPF válido: o pré-cadastro não foi criado."
     db.add(c)
     db.flush()
@@ -600,3 +630,76 @@ def registrar_webhooks(cfg: TotalpassConfig, url: str, cliente: ClienteTotalpass
     finally:
         c.fechar()
     return feito
+
+
+def validar_em_segundo_plano(checkin_id: int) -> None:
+    """Confirma no TotalPass, logo depois de responder o webhook, o check-in recém-chegado (validação automática).
+
+    Falhou? O check-in fica pendente (ou com o erro do TotalPass) e a recepção pode validar pela home."""
+    from app.core.db import SessionLocal
+
+    with SessionLocal() as db:
+        c = db.get(TotalpassCheckin, checkin_id)
+        if c is None or status_atual(c) != "pendente":
+            return
+        cfg = db.get(TotalpassConfig, c.config_id) if c.config_id else None
+        try:
+            validar_checkin(c, cfg)
+            descricao = f"Check-in validado automaticamente: {c.nome}"
+        except ErroTotalpass as exc:
+            descricao = f"Validação automática recusada: {c.nome} ({exc})"
+        except Exception:  # noqa: BLE001 - nunca derruba o processamento do webhook
+            log.exception("Falha inesperada na validação automática do check-in %s", checkin_id)
+            db.rollback()
+            return
+        audit.registrar(db, usuario=None, acao="totalpass.checkin_validar_auto", entidade="totalpass_checkin",
+                        entidade_id=c.id, descricao=descricao)
+        db.commit()
+
+
+def _motivo_recusa(mensagem: str | None) -> str:
+    m = (mensagem or "").lower()
+    if "lota" in m or "vaga" in m or "capacidade" in m:
+        return "class_overbooked"
+    return "denied_by_gym"
+
+
+def confirmar_reserva_em_segundo_plano(evento_id: int) -> None:
+    """Responde ao TotalPass, logo depois do webhook, se a reserva foi aceita (`confirmed`) ou recusada (`denied`).
+
+    O TotalPass exige a resposta em até 5 minutos. Cancelamentos, eventos descartados e repetidos não respondem."""
+    from app.core.db import SessionLocal
+
+    with SessionLocal() as db:
+        ev = db.get(TotalpassEvento, evento_id)
+        if ev is None or ev.resultado not in ("processado", "erro"):
+            return
+        url = url_confirmacao(ev.payload if isinstance(ev.payload, dict) else {})
+        if not endpoint_valido(url):
+            return
+        cfg = db.scalars(select(TotalpassConfig).where(TotalpassConfig.ativo.is_(True)).order_by(TotalpassConfig.id)).first()
+        if ev.reserva_id:
+            sessao = db.get(Reserva, ev.reserva_id)
+            un = db.get(AulaSessao, sessao.aula_sessao_id).unidade_id if sessao else None
+            cfg = db.scalar(select(TotalpassConfig).where(TotalpassConfig.unidade_id == un)) or cfg
+        if cfg is None:
+            return
+        estado = "confirmed" if ev.resultado == "processado" else "denied"
+        motivo = None if estado == "confirmed" else _motivo_recusa(ev.erro)
+        c = novo_cliente(cfg.ambiente)
+        try:
+            pk, lk = _chaves(cfg)
+            resp = c.confirmar_slot(c.autenticar(pk, lk), url, estado, motivo)
+            ok = resp.status_code == 200
+            detalhe = f"TotalPass respondeu {resp.status_code}"
+        except Exception as exc:  # noqa: BLE001 - nunca derruba o processamento do webhook
+            ok, detalhe = False, str(_traduzir_http(exc))
+        finally:
+            c.fechar()
+        texto = ("Reserva confirmada no TotalPass" if estado == "confirmed" else f"Reserva recusada no TotalPass ({motivo})")
+        if not ok:
+            texto = f"Falha ao responder a reserva ao TotalPass: {detalhe}"
+            log.warning("TotalPass: resposta da reserva (evento %s) falhou: %s", evento_id, detalhe)
+        audit.registrar(db, usuario=None, acao="totalpass.reserva_responder", entidade="totalpass_evento", entidade_id=ev.id,
+                        descricao=texto[:300])
+        db.commit()

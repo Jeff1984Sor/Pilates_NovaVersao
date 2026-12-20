@@ -21,7 +21,8 @@ from app.modules.integracoes import schemas as sc
 from app.modules.integracoes import tokens, totalpass
 from app.modules.integracoes.models import TotalpassCheckin, TotalpassConfig, TotalpassEvento
 
-CAMPOS_PUBLICOS = ("ativo", "place_id", "criar_aluno_automatico", "somente_dia", "servico_padrao_id", "sync_ativo", "ambiente")
+CAMPOS_PUBLICOS = ("ativo", "place_id", "criar_aluno_automatico", "somente_dia", "servico_padrao_id", "sync_ativo", "ambiente",
+                   "validar_checkin_automatico")
 SEGREDOS = ("partner_api_key", "place_api_key", "webhook_token")
 
 
@@ -96,7 +97,8 @@ def _config_out(u: Unidade, c: TotalpassConfig | None) -> sc.TotalpassConfigOut:
         unidade_id=u.id, unidade_nome=u.nome, configurada=c is not None, ativo=c.ativo if c else True,
         place_id=c.place_id if c else None, criar_aluno_automatico=c.criar_aluno_automatico if c else True,
         somente_dia=c.somente_dia if c else True, servico_padrao_id=c.servico_padrao_id if c else None,
-        sync_ativo=bool(c and c.sync_ativo), ambiente=(c.ambiente if c and c.ambiente else "producao"), sync_ultimo_em=c.sync_ultimo_em if c else None,
+        sync_ativo=bool(c and c.sync_ativo), ambiente=(c.ambiente if c and c.ambiente else "producao"),
+        validar_checkin_automatico=c.validar_checkin_automatico if c else True, sync_ultimo_em=c.sync_ultimo_em if c else None,
         sync_ultimo_resumo=c.sync_ultimo_resumo if c else None,
         partner_api_key=seg(c.partner_api_key_cifrado if c else None), place_api_key=seg(c.place_api_key_cifrado if c else None),
         webhook_token=seg(c.webhook_token_cifrado if c else None),
@@ -122,7 +124,7 @@ def config_da_unidade(ctx: Contexto, unidade_id: int, *, criar: bool = False) ->
     c = ctx.db.scalar(select(TotalpassConfig).where(TotalpassConfig.unidade_id == unidade_id))
     if c is None and criar:
         c = TotalpassConfig(unidade_id=unidade_id, ativo=True, criar_aluno_automatico=True, somente_dia=True, sync_ativo=False,
-                            ambiente="producao")
+                            ambiente="producao", validar_checkin_automatico=True)
         ctx.db.add(c)
         ctx.db.flush()
     return u, c
@@ -140,7 +142,8 @@ def totalpass_salvar(ctx: Contexto, unidade_id: int, dados: sc.TotalpassConfigIn
     antes = _fotografia(c)
     if dados.servico_padrao_id is not None and ctx.db.get(TipoServico, dados.servico_padrao_id) is None:
         raise erro(422, "Serviço padrão não encontrado.")
-    for campo in ("ativo", "criar_aluno_automatico", "somente_dia", "servico_padrao_id", "sync_ativo", "ambiente"):
+    for campo in ("ativo", "criar_aluno_automatico", "somente_dia", "servico_padrao_id", "sync_ativo", "ambiente",
+                  "validar_checkin_automatico"):
         setattr(c, campo, getattr(dados, campo))
     c.place_id = (dados.place_id or "").strip() or None
     alterados = []

@@ -58,6 +58,7 @@ function Formulario({ cfg, servicos, caminho }: { cfg: TotalpassConfig; servicos
     servico_padrao_id: cfg.servico_padrao_id ? String(cfg.servico_padrao_id) : "",
     sync_ativo: cfg.sync_ativo,
     ambiente: cfg.ambiente,
+    validar_checkin_automatico: cfg.validar_checkin_automatico,
   });
   const [seg, setSeg] = useState<Record<SegredoNome, string>>({ partner_api_key: "", place_api_key: "", webhook_token: "" });
   const [remover, setRemover] = useState<Record<SegredoNome, boolean>>({ partner_api_key: false, place_api_key: false, webhook_token: false });
@@ -82,6 +83,7 @@ function Formulario({ cfg, servicos, caminho }: { cfg: TotalpassConfig; servicos
         servico_padrao_id: f.servico_padrao_id ? Number(f.servico_padrao_id) : null,
         sync_ativo: f.sync_ativo,
         ambiente: f.ambiente,
+        validar_checkin_automatico: f.validar_checkin_automatico,
         limpar: (Object.keys(remover) as SegredoNome[]).filter((k) => remover[k]),
       };
       (Object.keys(seg) as SegredoNome[]).forEach((k) => {
@@ -240,6 +242,12 @@ function Formulario({ cfg, servicos, caminho }: { cfg: TotalpassConfig; servicos
 
         <section className="space-y-3">
           <h3 className="text-sm font-semibold">Como tratar as aulas</h3>
+          <SwitchRow
+            titulo="Confirmar check-ins e reservas automaticamente"
+            descricao="O sistema responde ao TotalPass assim que o aluno faz check-in ou reserva (o TotalPass exige a resposta em poucos minutos). Desligado, a recepção valida os check-ins pela home."
+          >
+            <Switch checked={f.validar_checkin_automatico} onCheckedChange={(v) => set("validar_checkin_automatico", v)} />
+          </SwitchRow>
           <SwitchRow titulo="Somente o dia de hoje" descricao="Eventos de outros dias são descartados (ficam registrados como descartados).">
             <Switch checked={f.somente_dia} onCheckedChange={(v) => set("somente_dia", v)} />
           </SwitchRow>

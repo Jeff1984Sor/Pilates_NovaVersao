@@ -8,6 +8,7 @@ from datetime import datetime, time
 from typing import Any
 
 from sqlalchemy import JSON, Boolean, ForeignKey, Index, String, Text, Time
+from sqlalchemy import true as sa_true
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.db import Base, Timestamped, UtcDateTime
@@ -84,6 +85,8 @@ class TotalpassConfig(Base, Timestamped, CodigoLegado):
     sync_ultimo_resumo: Mapped[str | None] = mapped_column(String(300))
     # --- aditivo (0002): ambiente das APIs do TotalPass (homologação = staging deles)
     ambiente: Mapped[str] = mapped_column(String(12), default="producao", server_default="producao")
+    # --- aditivo (0003): confirmar no TotalPass assim que o check-in chega (o portal de homologação exige)
+    validar_checkin_automatico: Mapped[bool] = mapped_column(Boolean, default=True, server_default=sa_true())
 
 
 class TotalpassEvento(Base, CodigoLegado):

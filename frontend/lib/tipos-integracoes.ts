@@ -35,6 +35,7 @@ export interface TotalpassConfig {
   servico_padrao_id: number | null;
   sync_ativo: boolean;
   ambiente: AmbienteTotalpass;
+  validar_checkin_automatico: boolean;
   sync_ultimo_em: string | null;
   sync_ultimo_resumo: string | null;
   partner_api_key: Segredo;
@@ -58,6 +59,7 @@ export interface TotalpassConfigIn {
   servico_padrao_id: number | null;
   sync_ativo: boolean;
   ambiente: AmbienteTotalpass;
+  validar_checkin_automatico: boolean;
   partner_api_key?: string | null;
   place_api_key?: string | null;
   webhook_token?: string | null;

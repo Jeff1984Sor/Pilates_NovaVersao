@@ -55,6 +55,7 @@ class TotalpassConfigOut(Base):
     servico_padrao_id: int | None
     sync_ativo: bool
     ambiente: Literal["producao", "homologacao"] = "producao"
+    validar_checkin_automatico: bool = True
     sync_ultimo_em: datetime | None
     sync_ultimo_resumo: str | None
     partner_api_key: SegredoOut
@@ -81,6 +82,7 @@ class TotalpassConfigIn(Base):
     servico_padrao_id: int | None = None
     sync_ativo: bool = False
     ambiente: Literal["producao", "homologacao"] = "producao"
+    validar_checkin_automatico: bool = True
     # somente escrita: ausente/vazio = manter. Para apagar, liste o nome em `limpar`.
     partner_api_key: str | None = Field(default=None, max_length=200)
     place_api_key: str | None = Field(default=None, max_length=200)
