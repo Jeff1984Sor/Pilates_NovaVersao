@@ -47,7 +47,7 @@ class Servidor:
 
     def __call__(self, r: httpx.Request) -> httpx.Response:
         self.chamadas.append(r)
-        if r.url.path == "/partner/auth":
+        if r.url.path.endswith("/partner/auth"):
             ok = json.loads(r.content) == {"partner_api_key": CHAVE_PARCEIRO, "place_api_key": CHAVE_UNIDADE}
             return httpx.Response(201, json={"token": "jwt-sintetico"}) if ok else httpx.Response(401, json={})
         if r.url.path.startswith("/api/v1/webhook_confirmations/"):
@@ -366,3 +366,13 @@ def test_cancelamento_nao_responde_ao_totalpass(client, db, tp):
     p["slot"]["status"] = "canceled"
     receber(client, tp, p)
     assert confirmacoes(s) == []
+
+
+def test_token_da_confirmacao_vem_do_mesmo_servidor_do_link(client, db, tp):
+    """Caso real (portal, 20/12/2026): o sandbox recusou (401) o token tirado no booking-api."""
+    s = instalar(ServidorReserva())
+    p = reserva(titulo="Yoga", url=f"{SANDBOX}/partner/slot/confirmSlot/3da34a1581187909ab1c6d88")
+    receber(client, tp, p)
+    auth = [str(c.url) for c in s.chamadas if c.url.path.endswith("/partner/auth")]
+    assert auth == [f"{SANDBOX}/partner/auth"] and confirmacoes(s) == [{"state": "confirmed"}]
+    assert totalpass.servidor_do_link("https://booking-api.totalpass.com/partner/slot/confirmSlot/x") == "https://booking-api.totalpass.com"

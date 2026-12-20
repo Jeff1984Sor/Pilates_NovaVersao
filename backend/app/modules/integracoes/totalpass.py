@@ -97,9 +97,9 @@ class ClienteTotalpass:
     def fechar(self) -> None:
         self._http.close()
 
-    def autenticar(self, partner_api_key: str, place_api_key: str, *, api: str = "reservas") -> str:
-        """Token JWT (vale 24 h). `api`: "reservas" (booking-api) ou "checkin" (gym-service-api)."""
-        base = self.gym_url if api == "checkin" else self.base_url
+    def autenticar(self, partner_api_key: str, place_api_key: str, *, api: str = "reservas", base: str | None = None) -> str:
+        """Token JWT (vale 24 h). `api`: "reservas" (booking-api) ou "checkin" (gym-service-api); `base` força o servidor."""
+        base = (base or (self.gym_url if api == "checkin" else self.base_url)).rstrip("/")
         resp = self._http.post(f"{base}/partner/auth",
                                json={"partner_api_key": partner_api_key, "place_api_key": place_api_key})
         resp.raise_for_status()
@@ -178,6 +178,11 @@ def eh_sandbox(url: str) -> bool:
     except Exception:  # noqa: BLE001
         return False
     return endpoint_valido(url) and u.path.startswith("/sandbox/")
+
+
+def servidor_do_link(url: str) -> str:
+    """https://developers-api.totalpass.com/sandbox/partner/slot/... -> https://developers-api.totalpass.com/sandbox"""
+    return url.split("/partner/", 1)[0]
 
 
 def url_confirmacao(payload: dict) -> str:
@@ -689,7 +694,8 @@ def confirmar_reserva_em_segundo_plano(evento_id: int) -> None:
         c = novo_cliente(cfg.ambiente)
         try:
             pk, lk = _chaves(cfg)
-            resp = c.confirmar_slot(c.autenticar(pk, lk), url, estado, motivo)
+            # o token vem do MESMO servidor do link (o sandbox do portal só aceita token tirado nele)
+            resp = c.confirmar_slot(c.autenticar(pk, lk, base=servidor_do_link(url)), url, estado, motivo)
             ok = resp.status_code == 200
             detalhe = f"TotalPass respondeu {resp.status_code}"
         except Exception as exc:  # noqa: BLE001 - nunca derruba o processamento do webhook
